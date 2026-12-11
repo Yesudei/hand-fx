@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="mn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000000">
+<title>Hand FX</title>
+<style>
+  * { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: #000; color: #fff; overflow: hidden; overscroll-behavior: none;
+    font: 500 15px/1.4 system-ui, -apple-system, sans-serif; user-select: none; -webkit-user-select: none; }
+  [hidden] { display: none !important; }
+  #view { position: fixed; inset: 0; width: 100vw; height: 100dvh; object-fit: contain; }
+  #cam { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+
+  button { font: inherit; color: inherit; border: 0; cursor: pointer; touch-action: manipulation; }
+  button:focus-visible { outline: 2px solid #39ff5a; outline-offset: 3px; }
+
+  .sheet { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 16px; padding: 24px; text-align: center; background: rgba(0,0,0,.82); z-index: 5; }
+  .sheet h1 { font-size: 26px; letter-spacing: -.01em; }
+  .sheet p { max-width: 34ch; color: #bdbdbd; white-space: pre-line; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+  .btn { min-height: 48px; padding: 0 22px; border-radius: 24px; background: #2a2a2a; }
+  .btn.main { background: #39ff5a; color: #001c06; font-weight: 700; }
+  #result video { max-width: 100%; max-height: 60dvh; border-radius: 10px; background: #000; }
+
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 3; padding: 28px 0 calc(14px + env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, rgba(0,0,0,.7)); }
+  #fxs { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding: 4px max(14px, env(safe-area-inset-left)) 12px; }
+  #fxs::-webkit-scrollbar { display: none; }
+  #fxs .chip { flex: none; touch-action: pan-x; }
+  #fxs .chip:first-child { margin-left: auto; }
+  #fxs .chip:last-child { margin-right: auto; }
+  #fxs .chip[aria-pressed="true"] { background: #39ff5a; color: #001c06; font-weight: 700; }
+  .ctl { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px;
+    padding: 0 max(14px, env(safe-area-inset-right)) 0 max(14px, env(safe-area-inset-left)); }
+  .ctl .side { display: flex; }
+  .ctl .side:last-child { justify-content: flex-end; }
+  .chip { min-height: 44px; padding: 0 14px; border-radius: 22px; background: rgba(30,30,30,.75); white-space: nowrap; }
+  .chip.off { color: #8a8a8a; }
+  #rec { width: 68px; height: 68px; border-radius: 50%; background: transparent; border: 4px solid #fff; padding: 5px; }
+  #rec i { display: block; width: 100%; height: 100%; border-radius: 50%; background: #ff2d2d; transition: transform .15s, border-radius .15s; }
+  .recording #rec i { transform: scale(.5); border-radius: 22%; }
+  .recording .ctl .chip { visibility: hidden; }
+  #top { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 0; right: 0; z-index: 3; text-align: center; pointer-events: none; }
+  #top span { display: inline-block; padding: 5px 13px; border-radius: 16px; background: rgba(0,0,0,.6); font-variant-numeric: tabular-nums; }
+  .recording #top span { background: #ff2d2d; }
+  .clean #bar, .clean #top { display: none; }
+  @media (max-width: 420px) { .chip { padding: 0 11px; font-size: 14px; } }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<video id="cam" playsinline muted autoplay></video>
+
+<div id="top"><span id="status" hidden></span></div>
+
+<div id="bar" hidden>
+  <div id="fxs" role="group" aria-label="Эффект"></div>
+  <div class="ctl">
+    <div class="side"><button class="chip" id="lines">Цэг</button></div>
+    <button id="rec" aria-label="Бичлэг эхлүүлэх"><i></i></button>
+    <div class="side"><button class="chip" id="flip">Эргүүлэх</button></div>
+  </div>
+</div>
+
+<div class="sheet" id="start">
+  <h1 id="startTitle">Hand FX</h1>
+  <p id="startText">Хоёр гараа камер руу харуулж, эрхий, долоовор хуруугаараа хүрээ хий.</p>
+  <button class="btn main" id="go">Камер асаах</button>
+</div>
+
+<div class="sheet" id="result" hidden>
+  <video id="preview" playsinline controls loop></video>
+  <p id="resultText" hidden></p>
+  <div class="row">
+    <button class="btn main" id="save">Хадгалах</button>
+    <button class="btn" id="again">Дахин бичих</button>
+  </div>
+</div>
+
+<script type="module">
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const params = new URLSearchParams(location.search);
+const $ = id => document.getElementById(id);
+const view = $('view'), cam = $('cam');
+const isTouch = matchMedia('(pointer: coarse)').matches;
+
+const state = {
+  fx: 0, lines: true, facing: 'user', mirror: true,
+  landmarker: null, stream: null, running: false, lastFrame: -1, handCount: 0,
+};
+
+/* ---------- WebGL ---------- */
+const gl = view.getContext('webgl2', { alpha: false, antialias: true });
+
+const VS_FULL = `#version 300 es
+in vec2 pos; out vec2 uv;
+void main(){ uv = vec2(pos.x*.5+.5, .5-pos.y*.5); gl_Position = vec4(pos,0.,1.); }`;
+
+const FS_HEAD = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 outColor;
+uniform sampler2D tex;
+uniform vec2 res;
+uniform float time, mirror, amount;
+uniform vec2 poly[4];           // pixels, y down
+uniform vec4 box;               // polygon bounds: min.xy, size.xy
+
+vec3 cam(vec2 p){ p = clamp(p, 0., 1.); if (mirror > .5) p.x = 1.-p.x; return texture(tex, p).rgb; }
+float luma(vec3 c){ return dot(c, vec3(.299,.587,.114)); }
+float hash(vec2 p){ vec3 q = fract(vec3(p.xyx)*.1031); q += dot(q, q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+vec3 hsv(float h, float s, float v){ return v*mix(vec3(1.), clamp(abs(fract(h+vec3(0.,2./3.,1./3.))*6.-3.)-1.,0.,1.), s); }
+
+float polyDist(vec2 p){
+  float d = dot(p-poly[0], p-poly[0]), s = 1.;
+  for (int i=0, j=3; i<4; j=i, i++){
+    vec2 e = poly[j]-poly[i], w = p-poly[i];
+    vec2 b = w - e*clamp(dot(w,e)/max(dot(e,e),1e-4), 0., 1.);
+    d = min(d, dot(b,b));
+    bvec3 c = bvec3(p.y>=poly[i].y, p.y<poly[j].y, e.x*w.y>e.y*w.x);
+    if (all(c) || all(not(c))) s = -s;
+  }
+  return s*sqrt(d);
+}
+
+vec2 sobel(vec2 p, float r){
+  vec2 e = r/res;
+  float a=luma(cam(p+e*vec2(-1,-1))), b=luma(cam(p+e*vec2(0,-1))), c=luma(cam(p+e*vec2(1,-1)));
+  float d=luma(cam(p+e*vec2(-1,0))),  f=luma(cam(p+e*vec2(1,0)));
+  float g=luma(cam(p+e*vec2(-1,1))),  h=luma(cam(p+e*vec2(0,1))),  i=luma(cam(p+e*vec2(1,1)));
+  return vec2(c+2.*f+i-a-2.*d-g, g+2.*h+i-a-2.*b-c);
+}
+vec3 soft(vec2 p, float r){
+  vec2 e = r/res;
+  return (cam(p)*2.+cam(p+e)+cam(p-e)+cam(p+vec2(e.x,-e.y))+cam(p+vec2(-e.x,e.y)))/6.;
+}
+
+vec3 ramp(float x){
+  x = fract(x)*5.;
+  vec3 c0=vec3(.13,.03,.22), c1=vec3(.55,.16,.78), c2=vec3(.10,.78,.22), c3=vec3(.30,.84,.88), c4=vec3(.93,.62,.90);
+  vec3 c = mix(c0,c1,smoothstep(.2,.8,x));
+  c = mix(c,c2,smoothstep(1.25,1.75,x));
+  c = mix(c,c3,smoothstep(2.25,2.75,x));
+  c = mix(c,c4,smoothstep(3.25,3.75,x));
+  return mix(c,c0,smoothstep(4.4,5.,x));
+}
+`;
+const GLOBE_NAME = 'Дэлхий';
+const FS_TAIL = `
+void main(){
+  vec2 px = uv*res;
+  float s = min(res.x,res.y)/720.;
+  vec3 c = cam(uv);
+  if (amount > .001) {
+    float d = polyDist(px);
+    float m = (1.-smoothstep(-.8*s,.8*s,d))*amount;
+    if (m > .001) c = mix(c, clamp(effect(uv,px,s),0.,1.), m);
+  }
+  outColor = vec4(c,1.);
+}`;
+
+// Each effect colours one pixel inside the window. p: 0..1 position, px: pixels, s: scale (1 at 720p)
+const EFFECTS = [
+['Reel', `vec3 effect(vec2 p, vec2 px, float s){
+  vec2 local = (px-box.xy)/max(box.zw, 1.);
+  vec2 cell = floor(local*vec2(3.,3.));
+  float beat = floor(time*1.6);
+  float kind = hash(cell + beat*7.31);
+  float l = luma(soft(p, 2.5*s));
+  vec2 g = sobel(p, 1.6*s);
+  float edge = smoothstep(.12, .7, length(g));
+  vec3 c = ramp(l*1.35 + time*.06 + floor(l*7.)*.03);
+  c = mix(c, vec3(.16,.02,.24), edge*.85);
+  if (kind > .86) {
+    c = mix(vec3(.10,.55,.05), vec3(.42,1.,.12), smoothstep(.15,.6,l));
+  } else if (kind > .64) {
+    vec2 q = floor(px/(3.*s));
+    float n = hash(q + floor(time*18.)*3.7);
+    vec3 dust = mix(vec3(.35,.80,.92), vec3(.92,.55,.75), hash(q*1.7+9.));
+    c = mix(c, dust*(.45+.75*l), step(.42, n));
+  }
+  return c;
+}`],
+['Неон', `vec3 effect(vec2 p, vec2 px, float s){
+  vec2 a = sobel(p, 1.3*s), b = sobel(p, 4.*s);
+  float core = smoothstep(.10,.55,length(a)), glow = smoothstep(.05,1.1,length(b));
+  vec3 c = hsv(atan(b.y,b.x)/6.2831+time*.12+p.y*.35, .85, 1.);
+  return c*glow*.75 + mix(c,vec3(1.),.55)*core + luma(cam(p))*vec3(.05,.0,.09);
+}`],
+['Glitch', `vec3 effect(vec2 p, vec2 px, float s){
+  float t = floor(time*11.);
+  float row = floor(px.y/(14.*s)), big = floor(px.y/(62.*s));
+  float shift = (hash(vec2(row,t))-.5)*.05*step(.72,hash(vec2(row,t+3.)))
+              + (hash(vec2(big,t))-.5)*.16*step(.80,hash(vec2(big,t+8.)));
+  vec2 q = p+vec2(shift,0.);
+  float k = .009+.012*hash(vec2(t,2.));
+  vec3 c = vec3(cam(q+vec2(k,0.)).r, cam(q).g, cam(q-vec2(k,0.)).b);
+  c = 1.-c;
+  c = pow(c, vec3(1.35))*vec3(1.1,.95,1.25);
+  c *= .82+.18*sin(px.y*3.14159/(2.*s));
+  return c;
+}`],
+['PS2', `vec3 effect(vec2 p, vec2 px, float s){
+  float cs = 5.*s;
+  vec2 q = floor(px/cs);
+  vec3 c = cam((q+.5)*cs/res);
+  float l = luma(c);
+  c = mix(vec3(l), c, .35)*vec3(.90,1.0,1.14);
+  c = (c-.5)*1.35+.52;
+  ivec2 b = ivec2(q)&3;
+  int m[16] = int[16](0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
+  c += (float(m[b.y*4+b.x])/16.-.5)/7.;
+  c = floor(clamp(c,0.,1.)*7.+.5)/7.;
+  return c*(.88+.12*step(.5, fract(px.y/(cs*2.))));
+}`],
+['Хром', `vec3 effect(vec2 p, vec2 px, float s){
+  float l = luma(soft(p, 4.*s));
+  vec2 g = sobel(p, 5.*s);
+  float v = .5+.5*sin(l*15. + g.x*2.2 - g.y*2.8 + time*1.4);
+  float w = .5+.5*sin(l*27. - g.x*3. + time*.9 + 1.);
+  vec3 c = mix(vec3(.05,.06,.09), vec3(.80,.87,.95), smoothstep(.08,.85,v));
+  c += pow(w, 9.)*vec3(.55,.6,.65);
+  return c*(.72+.42*l) + length(g)*.06;
+}`],
+['Дулаан', `vec3 effect(vec2 p, vec2 px, float s){
+  float x = smoothstep(.03,.88,luma(soft(p, 3.*s)))*5.;
+  vec3 c = mix(vec3(.02,.0,.12), vec3(.20,.04,.62), smoothstep(0.,1.,x));
+  c = mix(c, vec3(.82,.06,.52), smoothstep(1.,2.,x));
+  c = mix(c, vec3(1.,.38,.06), smoothstep(2.,3.,x));
+  c = mix(c, vec3(1.,.88,.14), smoothstep(3.,4.,x));
+  return mix(c, vec3(1.), smoothstep(4.,5.,x));
+}`],
+['X-ray', `vec3 effect(vec2 p, vec2 px, float s){
+  float l = 1.-luma(soft(p, 1.5*s));
+  float e = smoothstep(.1,.8,length(sobel(p, 1.5*s)));
+  return pow(l, 1.7)*vec3(.50,.82,1.05) + e*vec3(.45,.65,.8);
+}`],
+['Поп', `vec3 effect(vec2 p, vec2 px, float s){
+  float cs = 9.*s;
+  mat2 r = mat2(.866,.5,-.5,.866);
+  vec2 q = r*px;
+  vec2 mid = (floor(q/cs)+.5)*cs;
+  float l = luma(cam((transpose(r)*mid)/res));
+  float rad = sqrt(1.-.94*smoothstep(.03,.62,l))*.58*cs;
+  float ink = 1.-smoothstep(rad-.8*s, rad+.8*s, length(q-mid));
+  float band = fract(time*.12);
+  vec3 paper = mix(vec3(1.,.90,.18), vec3(.28,.95,.92), smoothstep(.35,.65,.5+.5*sin(band*6.2831)));
+  return mix(paper, vec3(.90,.07,.50), ink);
+}`],
+['ASCII', `float glyph(int n, vec2 q){
+  q = floor(q*vec2(-4.,-4.)+2.5);
+  if (q.x < 0. || q.x > 4. || q.y < 0. || q.y > 4.) return 0.;
+  return float((n >> int(q.x+5.*q.y)) & 1);
+}
+vec3 effect(vec2 p, vec2 px, float s){
+  float cs = 11.*s;
+  vec2 cell = floor(px/cs);
+  vec3 c = cam((cell+.5)*cs/res);
+  float l = pow(clamp(luma(c)*1.15, 0., 1.), .62);
+  int n = 4096;
+  if (l > .14) n = 65600;
+  if (l > .26) n = 332772;
+  if (l > .40) n = 15255086;
+  if (l > .54) n = 23385164;
+  if (l > .68) n = 13199452;
+  if (l > .82) n = 11512810;
+  float g = glyph(n, fract(px/cs)*2.-1.);
+  vec3 ink = mix(c*1.9, vec3(.9,.95,1.), .5)*(.35+.8*l);
+  return g*ink + .03;
+}`],
+['Матриц', `vec3 effect(vec2 p, vec2 px, float s){
+  vec2 size = vec2(11.,15.)*s;
+  vec2 cell = floor(px/size), q = fract(px/size);
+  float l = pow(luma(cam((cell+.5)*size/res)), .6);
+  float speed = 5.+9.*hash(vec2(cell.x,3.));
+  float trail = fract((cell.y - time*speed)/24. + hash(vec2(cell.x,7.)));
+  trail = pow(trail, 2.6);
+  vec2 bit = floor(q*vec2(5.,7.));
+  float on = step(.5, hash(bit + cell*13.7 + floor(time*4.+hash(cell)*9.)*.77));
+  on *= step(.5,bit.x)*step(bit.x,3.5)*step(.5,bit.y)*step(bit.y,5.5);
+  float b = (.08+1.5*l*l)*(.55+1.0*trail);
+  return on*(b*vec3(.18,1.15,.38) + step(.93,trail)*vec3(.6,.8,.65)*l) + l*l*vec3(.0,.30,.11);
+}`],
+['Толь', `vec3 effect(vec2 p, vec2 px, float s){
+  vec2 mid = box.xy + box.zw*.5, d = px-mid;
+  float seg = 3.14159/3., a = atan(d.y,d.x) + time*.25;
+  a = abs(mod(a, seg*2.)-seg) - time*.25;
+  vec2 q = (mid + length(d)*vec2(cos(a),sin(a)))/res;
+  q = abs(mod(q+1., 2.)-1.);
+  vec3 c = cam(q);
+  return mix(vec3(luma(c)), c, 1.45)*1.12;
+}`],
+['Манга', `vec3 effect(vec2 p, vec2 px, float s){
+  float l = luma(soft(p, 2.*s));
+  float line = smoothstep(.22,.5,length(sobel(p, 1.4*s)));
+  float cs = 6.*s;
+  vec2 q = mat2(.707,.707,-.707,.707)*px;
+  float d = length(fract(q/cs)-.5);
+  float tone = smoothstep(.18,.24,l);
+  float dots = smoothstep(.30,.40,d + (l-.32)*1.1);
+  float v = l > .52 ? 1. : tone*dots;
+  return vec3(v)*(1.-line)*vec3(.97,.98,1.);
+}`],
+];
+
+const FS_GLOBE = `
+uniform sampler2D earth, night;
+uniform vec3 globe;   // centre x, y and radius, in pixels
+uniform mat3 rot;     // view -> globe
+void main(){
+  vec2 px = uv*res;
+  vec3 c = cam(uv);
+  vec2 d = (px-globe.xy)/max(globe.z, 1.); d.y = -d.y;
+  float r = length(d);
+  vec3 n = vec3(d, sqrt(max(0., 1.-r*r)));
+  vec3 o = rot*n;
+  float ua = fract(atan(o.x,o.z)/6.28319+.5), ub = fract(ua+.5)-.5;
+  float u = fwidth(ua) < fwidth(ub)+.001 ? ua : ub;       // no visible seam in the Pacific
+  vec2 t = vec2(u, .5-asin(clamp(o.y,-1.,1.))/3.14159);
+  vec3 base = texture(earth, t).rgb, lights = texture(night, t).rgb;
+  if (globe.z > 1.) {
+    vec3 L = normalize(vec3(-.55,.45,.75));
+    float nl = dot(n, L), day = smoothstep(-.15,.30,nl);
+    vec3 col = base*(.06 + 1.45*pow(max(nl,0.),.75)) + lights*lights*1.8*(1.-day);
+    float sea = smoothstep(.02,.12,base.b-base.r);
+    col += sea*pow(max(dot(n, normalize(L+vec3(0.,0.,1.))),0.),42.)*vec3(.50,.52,.48);
+    col += vec3(.25,.55,1.)*pow(1.-n.z,2.6)*(.18+.95*day);
+    float lit = .35+.65*smoothstep(-.7,.8,dot(d/max(r,1e-3), normalize(L.xy)));
+    float halo = r > 1. ? exp(-(r-1.)*11.)*.75*lit : 0.;
+    c += vec3(.22,.52,1.)*halo;
+    float e = 1.2/globe.z;
+    c = mix(c, col, 1.-smoothstep(1.-e, 1.+e, r));
+  }
+  outColor = vec4(c,1.);
+}`;
+
+const VS_MARK = `#version 300 es
+in vec2 pos; in vec3 col; uniform vec2 res; uniform float size; out vec3 vCol;
+void main(){ vCol = col; vec2 c = pos/res*2.-1.; gl_Position = vec4(c.x,-c.y,0.,1.); gl_PointSize = size; }`;
+const FS_MARK = `#version 300 es
+precision highp float; in vec3 vCol; uniform float dotMode; out vec4 o;
+void main(){ if (dotMode>.5 && length(gl_PointCoord-.5)>.5) discard; o = vec4(vCol,1.); }`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  gl.bindAttribLocation(p, 0, 'pos'); gl.bindAttribLocation(p, 1, 'col');
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name.replace('[0]', '');
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+let G = null;
+function initGL() {
+  const fx = EFFECTS.map(([, code]) => program(VS_FULL, FS_HEAD + code + FS_TAIL)), mark = program(VS_MARK, FS_MARK);
+  const vaoFull = gl.createVertexArray();
+  gl.bindVertexArray(vaoFull);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const vaoMark = gl.createVertexArray(), bufMark = gl.createBuffer();
+  gl.bindVertexArray(vaoMark);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufMark);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 20, 8);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  G = { fx, mark, globe: program(VS_FULL, FS_HEAD + FS_GLOBE), vaoFull, vaoMark, bufMark, tex };
+}
+
+const NAMES = [...EFFECTS.map(e => e[0]), GLOBE_NAME], GLOBE = EFFECTS.length;
+
+/* ---------- hands ---------- */
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const HOLD = 220;   // ms a lost hand stays before the window fades
+
+// One Euro filter: steady when still, quick when moving
+class Euro {
+  constructor() { this.x = null; this.dx = 0; }
+  next(x, dt) {
+    if (this.x === null) { this.x = x; return x; }
+    const alpha = f => 1 / (1 + 1 / (2 * Math.PI * f * dt));
+    this.dx += alpha(1) * ((x - this.x) / dt - this.dx);
+    this.x += alpha(1.8 + 9 * Math.abs(this.dx)) * (x - this.x);
+    return this.x;
+  }
+}
+const newSlot = () => ({ pts: null, seen: -1e9, f: null, g: null });
+let slots = [newSlot(), newSlot()];
+const center = pts => ({ x: (pts[0].x + pts[9].x) / 2, y: (pts[0].y + pts[9].y) / 2 });
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function updateHands(hands, now, dt) {
+  hands = hands.slice(0, 2);
+  const live = slots.map(s => s.pts && now - s.seen < HOLD);
+  let order = [0, 1];
+  if (hands.length === 2) {
+    const c = hands.map(center);
+    if (live[0] && live[1]) {
+      const p = slots.map(s => center(s.pts));
+      if (dist(c[0], p[1]) + dist(c[1], p[0]) < dist(c[0], p[0]) + dist(c[1], p[1])) order = [1, 0];
+    } else if (c[0].x > c[1].x) order = [1, 0];
+  } else if (hands.length === 1) {
+    const c = center(hands[0]);
+    const d = slots.map((s, i) => live[i] ? dist(c, center(s.pts)) : 9);
+    order = [d[1] < d[0] ? 1 : 0];
+  }
+  hands.forEach((h, i) => {
+    const s = slots[order[i]];
+    if (!s.f || !live[order[i]] || dist(center(h), center(s.pts)) > .25) s.f = h.map(() => [new Euro(), new Euro()]);
+    s.pts = h.map((p, k) => ({ x: s.f[k][0].next(p.x, dt), y: s.f[k][1].next(p.y, dt) }));
+    s.seen = now;
+  });
+}
+
+function demoHands(t) {
+  const shape = [[0,0],[.18,-.1],[.3,-.22],[.42,-.32],[.55,-.36],[.1,-.5],[.14,-.72],[.16,-.9],[.18,-1.08],[-.04,-.5],[-.03,-.62],[-.04,-.52],[-.04,-.42],[-.16,-.46],[-.16,-.56],[-.16,-.46],[-.15,-.38],[-.28,-.4],[-.28,-.48],[-.27,-.4],[-.26,-.33]];
+  const asp = view.width / view.height, k = .24;
+  const hand = (cx, cy, sgn, rot) => shape.map(([x, y]) => {
+    x *= sgn;
+    return { x: cx + (x * Math.cos(rot) - y * Math.sin(rot)) * k / asp, y: cy + (x * Math.sin(rot) + y * Math.cos(rot)) * k };
+  });
+  return [hand(.22 + .04 * Math.sin(t), .72 + .05 * Math.cos(t * 1.3), 1, .15 * Math.sin(t)), hand(.78 - .05 * Math.sin(t * .8), .55, -1, .5 + .3 * Math.sin(t * .7))];
+}
+
+/* ---------- globe: show both hands and it pops out between them and stays put; pinch to turn, pinch with both hands to resize, two fists to close ---------- */
+const EARTH = 'https://cdn.jsdelivr.net/npm/three-globe@2.45.7/example/img/';
+const HINT = 'Хоёр гараа дэлгэж харуулаарай';
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const qMul = (a, b) => [
+  a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1],
+  a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
+  a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3],
+  a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2]];
+const qNorm = q => { const n = Math.hypot(...q); return q.map(v => v / n); };
+const qRot = (x, y, z) => {   // rotation vector (radians)
+  const a = Math.hypot(x, y, z); if (a < 1e-6) return [0, 0, 0, 1];
+  const k = Math.sin(a / 2) / a; return [x * k, y * k, z * k, Math.cos(a / 2)];
+};
+const HOME = qMul(qRot(.45, 0, 0), qRot(0, -105 * Math.PI / 180, 0));   // Mongolia facing the viewer
+
+const globe = { on: false, s: 0, v: 0, x: 0, y: 0, r: 1, rt: 1, q: HOME, wx: 0, wy: 0, since: 0, two: null };
+let earthState = '';   // '' | 'loading' | 'ready' | 'failed'
+
+function loadImage(url) {
+  return new Promise((ok, no) => {
+    const im = new Image(); im.crossOrigin = 'anonymous';
+    im.onload = () => ok(im); im.onerror = () => no(new Error('image: ' + url)); im.src = url;
+  });
+}
+async function loadEarth() {
+  if (earthState === 'loading' || earthState === 'ready') return;
+  earthState = 'loading'; globeHint();
+  try {
+    const images = await Promise.all(['earth-blue-marble.jpg', 'earth-night.jpg'].map(f => loadImage(EARTH + f)));
+    const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+    images.forEach((im, i) => {
+      gl.activeTexture(gl.TEXTURE1 + i);
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, im);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+    });
+    gl.activeTexture(gl.TEXTURE0);
+    earthState = 'ready';
+  } catch (e) { console.error(e); earthState = 'failed'; }
+  globeHint();
+}
+function globeHint() {
+  if (recorder || !state.running) return;
+  status(state.fx !== GLOBE ? '' : earthState === 'failed' ? 'Дэлхийн зураг ачаалагдсангүй. «Дэлхий»-г дахин дарна уу.'
+    : earthState !== 'ready' ? 'Дэлхий ачаалж байна…' : globe.on ? '' : HINT);
+}
+function resetGlobe() { Object.assign(globe, { on: false, s: 0, v: 0, since: 0, two: null }); }
+
+function readHand(slot, now, W, H) {
+  const p = slot.pts, g = slot.g ||= { pinch: false, flip: 0, last: null };
+  const D = (a, b) => Math.hypot((p[a].x - p[b].x) * W, (p[a].y - p[b].y) * H);
+  g.size = Math.max(D(0, 9), D(5, 17) * 1.4, 1);
+  const fingers = [[8, 6], [12, 10], [16, 14], [20, 18]];
+  g.fist = fingers.every(([tip, pip]) => D(tip, 0) < D(pip, 0) * 1.05);
+  const want = !g.fist && D(4, 8) < g.size * (g.pinch ? .5 : .32);
+  if (want === g.pinch) g.flip = 0;
+  else if (!g.flip) g.flip = now;
+  else if (now - g.flip > 70) { g.pinch = want; g.flip = 0; g.last = null; }
+  const mean = ids => ({ x: ids.reduce((a, i) => a + p[i].x, 0) / ids.length * W, y: ids.reduce((a, i) => a + p[i].y, 0) / ids.length * H });
+  g.palm = mean([0, 5, 9, 13, 17]); g.tip = mean([4, 8]);
+  return g;
+}
+
+function updateGlobe(now, dt, W, H) {
+  const m = Math.min(W, H), hands = [];
+  for (const s of slots) {
+    if (s.pts && now - s.seen < HOLD) { s.g = readHand(s, now, W, H); hands.push(s); } else s.g = null;
+  }
+  // both hands open -> pop out between them; both fists -> close
+  const both = hands.length === 2, fists = both && hands.every(h => h.g.fist);
+  const wantsChange = globe.on ? fists : both && earthState === 'ready' && hands.every(h => !h.g.fist && !h.g.pinch);
+  if (!wantsChange) globe.since = 0;
+  else if (!globe.since) globe.since = now;
+  else if (now - globe.since > 350) {
+    globe.since = 0;
+    if (globe.on) globe.on = false;
+    else {
+      const [a, b] = hands.map(h => h.g.palm);
+      const r = clamp(Math.hypot(a.x - b.x, a.y - b.y) * .34, .12 * m, .42 * m);
+      Object.assign(globe, { on: true, r, rt: r, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, v: 0, q: qMul(qRot(0, -4.2, 0), HOME), wx: 0, wy: 6.7, two: null });
+    }
+    globeHint();
+  }
+
+  const pinching = globe.on ? hands.filter(s => s.g.pinch) : [];
+  if (pinching.length === 2) {
+    const [a, b] = pinching.map(s => s.g.tip).sort((p, q) => p.x - q.x);
+    const now2 = { d: Math.max(Math.hypot(a.x - b.x, a.y - b.y), 1), a: Math.atan2(b.y - a.y, b.x - a.x) };
+    const t = globe.two ||= { ...now2, d0: now2.d, r0: globe.rt };
+    globe.rt = clamp(t.r0 * (now2.d + .3 * m) / (t.d0 + .3 * m), .06 * m, 2 * m);   // the extra .3 keeps close hands from overshooting
+    let turn = now2.a - t.a; if (Math.abs(turn) > 1.5) turn = 0;        // hands crossed
+    globe.q = qNorm(qMul(qRot(0, 0, -turn), globe.q));
+    t.a = now2.a;
+    pinching.forEach(s => s.g.last = null);
+    globe.wx = globe.wy = 0;
+  } else {
+    globe.two = null;
+    if (pinching.length === 1) {
+      const g = pinching[0].g;
+      if (g.last) {
+        const k = 1 / Math.max(globe.r, .18 * m), ax = (g.tip.y - g.last.y) * k, ay = (g.tip.x - g.last.x) * k;
+        globe.q = qNorm(qMul(qRot(ax, ay, 0), globe.q));
+        const mixIn = 1 - Math.exp(-dt * 14);
+        globe.wx += (ax / dt - globe.wx) * mixIn; globe.wy += (ay / dt - globe.wy) * mixIn;
+      }
+      g.last = g.tip;
+    } else {
+      globe.q = qNorm(qMul(qMul(qRot(globe.wx * dt, globe.wy * dt, 0), globe.q), qRot(0, .22 * dt, 0)));
+      const fade = Math.exp(-dt * 1.6); globe.wx *= fade; globe.wy *= fade;
+    }
+  }
+
+  globe.r += (globe.rt - globe.r) * (1 - Math.exp(-dt * 16));
+  for (let i = 0, h = dt / 4; i < 4; i++) {        // springy pop
+    globe.v += (170 * ((globe.on ? 1 : 0) - globe.s) - (globe.on ? 15 : 26) * globe.v) * h;
+    globe.s += globe.v * h;
+    if (globe.s < 0) { globe.s = 0; globe.v = 0; }
+  }
+}
+
+function drawGlobe(W, H) {
+  const { p, u } = G.globe, [x, y, z, w] = globe.q;
+  gl.useProgram(p);
+  gl.uniform2f(u.res, W, H);
+  gl.uniform1f(u.mirror, state.mirror ? 1 : 0);
+  gl.uniform1i(u.tex, 0); gl.uniform1i(u.earth, 1); gl.uniform1i(u.night, 2);
+  gl.uniform3f(u.globe, globe.x, globe.y, earthState === 'ready' && globe.s > .01 ? globe.r * globe.s : 0);
+  // columns of the inverse rotation: view -> globe
+  gl.uniformMatrix3fv(u.rot, false, [
+    1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w),
+    2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w),
+    2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]);
+  gl.bindVertexArray(G.vaoFull);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ---------- frame ---------- */
+let windowAlpha = 0, lastPoly = null, lastNow = 0, detectAt = 0;
+let recorder = null, chunks = [], clip = null, recTimer = 0;
+const t0 = performance.now();
+
+function frame() {
+  if (!state.running) return;
+  requestAnimationFrame(frame);
+  const w = cam.videoWidth, h = cam.videoHeight;
+  if (!w || cam.readyState < 2) return;
+  if ((view.width !== w || view.height !== h) && !recorder) { view.width = w; view.height = h; }
+
+  const now = performance.now(), dt = Math.min(.1, Math.max(.001, (now - lastNow) / 1000));
+  lastNow = now;
+  if (cam.currentTime !== state.lastFrame) {
+    state.lastFrame = cam.currentTime;
+    gl.bindTexture(gl.TEXTURE_2D, G.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cam);
+    const step = Math.min(.1, Math.max(.008, (now - (detectAt || now - 33)) / 1000));
+    detectAt = now;
+    let hands = [];
+    if (params.has('demo')) hands = (window.__demo || demoHands)((now - t0) / 1000);
+    else if (state.landmarker) {
+      hands = state.landmarker.detectForVideo(cam, now).landmarks
+        .map(l => l.map(p => ({ x: state.mirror ? 1 - p.x : p.x, y: p.y })));
+    }
+    state.handCount = hands.length;
+    updateHands(hands, performance.now(), step);   // stamp after detection, so a slow device does not drop the hands
+  }
+  draw(now, dt);
+}
+
+function draw(now, dt) {
+  const W = view.width, H = view.height;
+  const live = slots.filter(s => s.pts && now - s.seen < HOLD);
+  gl.viewport(0, 0, W, H);
+  gl.bindTexture(gl.TEXTURE_2D, G.tex);
+  if (state.fx === GLOBE) { updateGlobe(now, dt, W, H); drawGlobe(W, H); }
+  else {
+    if (live.length === 2) {
+      const pts = live.flatMap(s => [s.pts[4], s.pts[8]]).map(p => ({ x: p.x * W, y: p.y * H }));
+      const cx = pts.reduce((a, p) => a + p.x, 0) / 4, cy = pts.reduce((a, p) => a + p.y, 0) / 4;
+      pts.sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+      lastPoly = pts;
+    }
+    const target = live.length === 2 ? 1 : 0;
+    windowAlpha += Math.sign(target - windowAlpha) * Math.min(Math.abs(target - windowAlpha), dt * 9);
+
+    const { p: prog, u } = G.fx[state.fx];
+    gl.useProgram(prog);
+    gl.uniform2f(u.res, W, H);
+    gl.uniform1f(u.time, (now - t0) / 1000);
+    gl.uniform1f(u.mirror, state.mirror ? 1 : 0);
+    gl.uniform1f(u.amount, lastPoly ? windowAlpha : 0);
+    if (lastPoly) {
+      gl.uniform2fv(u.poly, new Float32Array(lastPoly.flatMap(p => [p.x, p.y])));
+      const xs = lastPoly.map(p => p.x), ys = lastPoly.map(p => p.y);
+      const x0 = Math.min(...xs), y0 = Math.min(...ys);
+      gl.uniform4f(u.box, x0, y0, Math.max(...xs) - x0, Math.max(...ys) - y0);
+    }
+    gl.bindVertexArray(G.vaoFull);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  if (state.lines && live.length) {
+    const s = Math.min(W, H) / 720, half = 2.4 * s, v = [], dots = [];
+    for (const { pts } of live) {
+      const p = pts.map(q => [q.x * W, q.y * H]);
+      for (const [a, b] of BONES) {
+        const dx = p[b][0] - p[a][0], dy = p[b][1] - p[a][1], n = Math.hypot(dx, dy) || 1;
+        const ox = -dy / n * half, oy = dx / n * half, r = [1, .08, .10];
+        const A = [p[a][0] + ox, p[a][1] + oy, ...r], B = [p[a][0] - ox, p[a][1] - oy, ...r];
+        const C = [p[b][0] + ox, p[b][1] + oy, ...r], D = [p[b][0] - ox, p[b][1] - oy, ...r];
+        v.push(...A, ...B, ...C, ...C, ...B, ...D);
+      }
+      for (const q of p) dots.push(q[0], q[1], .15, 1, .22);
+    }
+    gl.useProgram(G.mark.p);
+    gl.bindVertexArray(G.vaoMark);
+    gl.bindBuffer(gl.ARRAY_BUFFER, G.bufMark);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...v, ...dots]), gl.DYNAMIC_DRAW);
+    gl.uniform2f(G.mark.u.res, W, H);
+    gl.uniform1f(G.mark.u.size, 13 * s);
+    gl.uniform1f(G.mark.u.dotMode, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, v.length / 5);
+    gl.uniform1f(G.mark.u.dotMode, 1);
+    gl.drawArrays(gl.POINTS, v.length / 5, dots.length / 5);
+  }
+}
+
+/* ---------- start, camera, errors ---------- */
+function status(text) { $('status').textContent = text || ''; $('status').hidden = !text; }
+function refresh() {
+  fxButtons.forEach((b, i) => b.setAttribute('aria-pressed', i === state.fx));
+  $('lines').classList.toggle('off', !state.lines);
+  $('lines').setAttribute('aria-pressed', state.lines);
+}
+function fail(title, text) {
+  state.running = false;
+  stopRec();
+  $('bar').hidden = true; status('');
+  $('startTitle').textContent = title; $('startText').textContent = text;
+  $('go').textContent = 'Дахин оролдох'; $('go').disabled = false;
+  $('start').hidden = false;
+}
+
+async function openCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('insecure'), { name: 'Insecure' });
+  state.stream?.getTracks().forEach(t => t.stop());
+  state.stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: state.facing }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+  });
+  const track = state.stream.getVideoTracks()[0];
+  state.mirror = (track.getSettings().facingMode || state.facing) !== 'environment';
+  track.addEventListener('ended', () => fail('Камер тасарлаа', 'Камерыг өөр програм авсан эсвэл салсан байна.'));
+  cam.srcObject = state.stream;
+  await cam.play();
+  slots = [newSlot(), newSlot()]; lastPoly = null; windowAlpha = 0; state.lastFrame = -1;
+}
+
+async function loadModel() {
+  if (state.landmarker || params.has('demo')) return;
+  const { FilesetResolver, HandLandmarker } = await import(MP + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(MP + '/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: 'VIDEO', numHands: 2,
+    minHandDetectionConfidence: .5, minHandPresenceConfidence: .5, minTrackingConfidence: .5,
+  });
+  if (params.has('cpu')) state.landmarker = await make('CPU');
+  else try { state.landmarker = await make('GPU'); }
+  catch (e) { console.warn('GPU delegate failed, using CPU', e); state.landmarker = await make('CPU'); }
+}
+
+const CAMERA_ERRORS = {
+  Insecure: ['Камер нээгдэхгүй байна', 'Энэ хуудсыг https:// хаягаар нээнэ үү.'],
+  NotAllowedError: ['Камерын зөвшөөрөл алга', 'iPhone: хаягийн мөрний тохиргоо → Camera → Allow.\nMac: System Settings → Privacy & Security → Camera.'],
+  NotFoundError: ['Камер олдсонгүй', 'Камертай төхөөрөмж дээр нээнэ үү.'],
+  NotReadableError: ['Камер завгүй байна', 'Камер ашиглаж байгаа өөр програмаа хаагаад дахин оролдоорой.'],
+};
+
+async function start() {
+  $('go').disabled = true;
+  try {
+    if (!gl) throw new Error('Энэ browser WebGL2 дэмжихгүй байна.');
+    if (!G) initGL();
+    $('go').textContent = 'Камер нээж байна…';
+    await openCamera();
+  } catch (e) {
+    console.error(e);
+    const [t, m] = CAMERA_ERRORS[e.name] || ['Эхлүүлж чадсангүй', String(e.message || e)];
+    return fail(t, m);
+  }
+  try {
+    $('go').textContent = 'Гар таних загвар ачаалж байна…';
+    await loadModel();
+  } catch (e) {
+    console.error(e);
+    return fail('Загвар ачаалагдсангүй', 'Интернэтээ шалгаад дахин оролдоорой.');
+  }
+  $('start').hidden = true; $('bar').hidden = false;
+  if (!state.running) { state.running = true; requestAnimationFrame(frame); }
+  loadEarth();   // ready before it is first needed
+  navigator.wakeLock?.request('screen').catch(() => {});
+}
+$('go').onclick = start;
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopRec();
+  else if (state.running) { cam.play().catch(() => {}); navigator.wakeLock?.request('screen').catch(() => {}); }
+});
+
+$('flip').hidden = !isTouch;
+$('flip').onclick = async () => {
+  if (recorder) return;
+  state.facing = state.facing === 'user' ? 'environment' : 'user';
+  try { await openCamera(); }
+  catch (e) { console.error(e); const [t, m] = CAMERA_ERRORS[e.name] || ['Камер солигдсонгүй', String(e.message || e)]; fail(t, m); }
+};
+const fxButtons = NAMES.map((name, i) => {
+  const b = document.createElement('button');
+  b.className = 'chip'; b.textContent = name; b.onclick = () => setFx(i);
+  if (i === GLOBE) $('fxs').prepend(b); else $('fxs').append(b);
+  return b;
+});
+function setFx(i) {
+  state.fx = (i + NAMES.length) % NAMES.length;
+  refresh();
+  resetGlobe(); lastPoly = null; windowAlpha = 0;
+  if (state.fx === GLOBE) loadEarth();
+  globeHint();
+  const strip = $('fxs'), b = fxButtons[state.fx];
+  strip.scrollTo({ left: b.offsetLeft - strip.offsetLeft - (strip.clientWidth - b.offsetWidth) / 2, behavior: 'smooth' });
+}
+const toggleLines = () => { state.lines = !state.lines; refresh(); };
+$('lines').onclick = toggleLines;
+
+/* ---------- recording ---------- */
+function startRec() {
+  const type = ['video/mp4;codecs=avc1.640028', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm']
+    .find(t => window.MediaRecorder?.isTypeSupported(t));
+  if (!type) { status('Энэ browser бичлэг дэмждэггүй. Дэлгэцээ бичээрэй.'); setTimeout(() => status(''), 4000); return; }
+  chunks = [];
+  recorder = new MediaRecorder(view.captureStream(30), { mimeType: type, videoBitsPerSecond: 20e6 });
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = finishRec;
+  recorder.start(1000);
+  const begin = performance.now();
+  const tick = () => { const s = Math.floor((performance.now() - begin) / 1000); status(`${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`); };
+  tick(); recTimer = setInterval(tick, 250);
+  document.body.classList.add('recording');
+  $('rec').setAttribute('aria-label', 'Бичлэг зогсоох');
+}
+function stopRec() { if (recorder?.state === 'recording') recorder.stop(); }
+function finishRec() {
+  const mime = recorder.mimeType.split(';')[0];
+  recorder = null; clearInterval(recTimer); status(''); globeHint();
+  document.body.classList.remove('recording', 'clean');
+  $('rec').setAttribute('aria-label', 'Бичлэг эхлүүлэх');
+  const d = new Date(), z = n => String(n).padStart(2, '0');
+  const name = `handfx-${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.${mime.includes('mp4') ? 'mp4' : 'webm'}`;
+  clip = new File(chunks, name, { type: mime });
+  $('preview').src = URL.createObjectURL(clip);
+  $('preview').play().catch(() => {});
+  $('resultText').hidden = true;
+  $('result').hidden = false;
+}
+const toggleRec = () => recorder ? stopRec() : startRec();
+$('rec').onclick = toggleRec;
+
+$('save').onclick = async () => {
+  if (isTouch && navigator.canShare?.({ files: [clip] })) {
+    try { await navigator.share({ files: [clip] }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = $('preview').src; a.download = clip.name; a.click();
+  $('resultText').textContent = `${clip.name} — Downloads-д хадгаллаа.`; $('resultText').hidden = false;
+};
+$('again').onclick = () => {
+  $('preview').pause(); URL.revokeObjectURL($('preview').src); $('preview').removeAttribute('src');
+  clip = null; chunks = []; $('result').hidden = true;
+};
+
+/* ---------- Mac keys: arrows or 1-9 effect, L dots, H hide buttons, Space record ---------- */
+addEventListener('keydown', e => {
+  if (e.repeat || e.metaKey || e.ctrlKey || !state.running || !$('result').hidden) return;
+  if (e.key >= '1' && e.key <= '9') setFx(+e.key - 1);
+  else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); setFx(state.fx + (e.key === 'ArrowRight' ? 1 : -1)); }
+  else if (e.code === 'KeyG') setFx(GLOBE);
+  else if (e.code === 'KeyL') toggleLines();
+  else if (e.code === 'KeyH') document.body.classList.toggle('clean');
+  else if (e.code === 'Space') { e.preventDefault(); document.activeElement?.blur(); toggleRec(); }
+});
+
+refresh();
+window.__handfx = { state, globe, get earth() { return earthState; }, get slots() { return slots; } };
+</script>
+</body>
+</html>
